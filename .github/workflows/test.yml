@@ -1,0 +1,154 @@
+name: Test Suite
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  infrastructure-tests:
+    name: Infrastructure Tests
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.12.2
+
+      - name: Terraform Format Check
+        run: terraform fmt -check -recursive
+
+      - name: Terraform Init
+        run: terraform init -backend=false
+
+      - name: Terraform Validate
+        run: terraform validate
+
+      - name: Terraform Plan (Dry Run)
+        run: terraform plan -out=tfplan
+        env:
+          TF_VAR_domain_name: "test.example.com"
+          TF_VAR_project_name: "test-pretix"
+          TF_VAR_environment: "test"
+
+  docker-tests:
+    name: Docker Tests
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./docker/Dockerfile
+          push: false
+          tags: pretix:test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Test Docker image structure
+        run: |
+          # Test if image was built
+          docker images | grep pretix:test
+          
+          # Test image size (should be reasonable)
+          SIZE=$(docker images pretix:test --format "table {{.Size}}" | tail -1)
+          echo "Image size: $SIZE"
+
+      - name: Test container startup
+        run: |
+          # Start container with test environment
+          docker run -d --name test-pretix \
+            -e DB_HOST=test-db \
+            -e DB_PORT=5432 \
+            -e DB_USER=test \
+            -e DB_NAME=test \
+            -e DB_PASSWORD=test \
+            -e REDIS_HOST=test-redis \
+            -e REDIS_PORT=6379 \
+            pretix:test sleep 30
+          
+          # Wait for startup
+          sleep 10
+          
+          # Check if container is running
+          if docker ps | grep test-pretix; then
+            echo "✅ Container started successfully"
+          else
+            echo "❌ Container failed to start"
+            docker logs test-pretix
+            exit 1
+          fi
+          
+          # Cleanup
+          docker stop test-pretix
+          docker rm test-pretix
+
+  script-tests:
+    name: Script Tests
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Test deploy script syntax
+        run: |
+          bash -n scripts/deploy.sh
+          bash -n scripts/destroy.sh
+
+      - name: Test deploy script help
+        run: |
+          ./scripts/deploy.sh --help || true
+          ./scripts/deploy.sh help || true
+
+      - name: Validate deployment files
+        run: |
+          # Check if required deployment files exist
+          test -f deployment/initial/Dockerrun.aws.json
+          test -f deployment/initial/.ebextensions/01-efs-mount.config
+          test -f deployment/initial/.ebextensions/02-pretix-setup.config
+          
+          # Validate JSON syntax
+          python3 -m json.tool deployment/initial/Dockerrun.aws.json > /dev/null
+          
+          echo "✅ All deployment files are valid"
+
+  security-tests:
+    name: Security Tests
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Run Bandit security linter
+        run: |
+          pip install bandit
+          bandit -r . -f json -o bandit-report.json || true
+          
+      - name: Check for secrets in code
+        run: |
+          # Check for potential secrets
+          if grep -r -i "password\|secret\|key" --include="*.tf" --include="*.yml" --include="*.yaml" .; then
+            echo "⚠️ Found potential secrets in code. Please review."
+          else
+            echo "✅ No obvious secrets found in code"
+          fi
+
+      - name: Validate Terraform security
+        uses: aquasecurity/tfsec-action@v1.0.3
+        with:
+          soft_fail: true

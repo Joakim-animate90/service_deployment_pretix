@@ -1,0 +1,69 @@
+{
+  "AWSEBDockerrunVersion": "1",
+  "Image": {
+    "Name": "578314019412.dkr.ecr.us-west-2.amazonaws.com/pretix:latest",
+    "Update": "true"
+  },
+  "Ports": [
+    {
+      "ContainerPort": "8000"
+    }
+  ],
+  "Volumes": [
+    {
+      "HostDirectory": "/data",
+      "ContainerDirectory": "/data"
+    },
+    {
+      "HostDirectory": "/etc/pretix",
+      "ContainerDirectory": "/etc/pretix"
+    }
+  ],
+  "Environment": [
+    {
+      "Name": "AWS_DEFAULT_REGION",
+      "Value": "us-west-2"
+    },
+    {
+      "Name": "DB_HOST",
+      "Value": "pretix-prod-postgres.cbk2q0ocaax2.us-west-2.rds.amazonaws.com"
+    },
+    {
+      "Name": "DB_PORT",
+      "Value": "5432"
+    },
+    {
+      "Name": "DB_NAME",
+      "Value": "pretix"
+    },
+    {
+      "Name": "DB_USER",
+      "Value": "pretix"
+    },
+    {
+      "Name": "REDIS_HOST",
+      "Value": "master.pretix-prod-redis.he7kdc.usw2.cache.amazonaws.com"
+    },
+    {
+      "Name": "REDIS_PORT",
+      "Value": "6379"
+    },
+    {
+      "Name": "DB_PASSWORD_SSM_PARAM",
+      "Value": "/pretix/database/password"
+    },
+    {
+      "Name": "PRETIX_SECRET_KEY_SSM_PARAM",
+      "Value": "/pretix/secret_key"
+    },
+    {
+      "Name": "PRETIX_ADMIN_PASSWORD_SSM_PARAM",
+      "Value": "/pretix/admin/password"
+    },
+    {
+      "Name": "DB_PASSWORD",
+      "Value": "Q)TMB-JA!0xg_5+=T)p9*rum9=Em[]p4"
+    }
+  ],
+  "Command": "web"
+}

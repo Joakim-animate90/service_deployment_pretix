@@ -1,0 +1,154 @@
+name: Health Monitoring
+
+on:
+  schedule:
+    # Run every 15 minutes
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+env:
+  AWS_REGION: us-west-2
+  EB_APPLICATION_NAME: pretix-prod
+  EB_ENVIRONMENT_NAME: pretix-prod
+
+jobs:
+  health-check:
+    name: Application Health Check
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Check Elastic Beanstalk health
+        id: eb-health
+        run: |
+          HEALTH=$(aws elasticbeanstalk describe-environments \
+            --application-name ${{ env.EB_APPLICATION_NAME }} \
+            --environment-names ${{ env.EB_ENVIRONMENT_NAME }} \
+            --query 'Environments[0].Health' \
+            --output text)
+          
+          STATUS=$(aws elasticbeanstalk describe-environments \
+            --application-name ${{ env.EB_APPLICATION_NAME }} \
+            --environment-names ${{ env.EB_ENVIRONMENT_NAME }} \
+            --query 'Environments[0].Status' \
+            --output text)
+          
+          echo "health=$HEALTH" >> $GITHUB_OUTPUT
+          echo "status=$STATUS" >> $GITHUB_OUTPUT
+          
+          echo "Environment Health: $HEALTH"
+          echo "Environment Status: $STATUS"
+
+      - name: Check application endpoints
+        id: app-check
+        run: |
+          # Test main application
+          if curl -f -s --max-time 30 https://antinvestor.tech/healthcheck/; then
+            echo "main=healthy" >> $GITHUB_OUTPUT
+            echo "✅ Main application is healthy"
+          else
+            echo "main=unhealthy" >> $GITHUB_OUTPUT
+            echo "❌ Main application is unhealthy"
+          fi
+          
+          # Test admin interface
+          if curl -f -s --max-time 30 https://antinvestor.tech/control/ > /dev/null; then
+            echo "admin=healthy" >> $GITHUB_OUTPUT
+            echo "✅ Admin interface is accessible"
+          else
+            echo "admin=unhealthy" >> $GITHUB_OUTPUT
+            echo "❌ Admin interface is not accessible"
+          fi
+
+      - name: Check database connectivity
+        run: |
+          # Get RDS instance status
+          RDS_STATUS=$(aws rds describe-db-instances \
+            --query 'DBInstances[?DBName==`pretix`].DBInstanceStatus' \
+            --output text)
+          
+          echo "RDS Status: $RDS_STATUS"
+          
+          if [ "$RDS_STATUS" != "available" ]; then
+            echo "❌ RDS instance is not available"
+            exit 1
+          else
+            echo "✅ RDS instance is available"
+          fi
+
+      - name: Check Redis connectivity
+        run: |
+          # Get Redis cluster status
+          REDIS_STATUS=$(aws elasticache describe-cache-clusters \
+            --cache-cluster-id pretix-prod-redis-001 \
+            --query 'CacheClusters[0].CacheClusterStatus' \
+            --output text 2>/dev/null || echo "not-found")
+          
+          echo "Redis Status: $REDIS_STATUS"
+          
+          if [ "$REDIS_STATUS" != "available" ]; then
+            echo "⚠️ Redis cluster status: $REDIS_STATUS"
+          else
+            echo "✅ Redis cluster is available"
+          fi
+
+      - name: Alert on critical issues
+        if: steps.eb-health.outputs.health == 'Red' || steps.app-check.outputs.main == 'unhealthy'
+        run: |
+          echo "🚨 CRITICAL ALERT: Application is unhealthy!"
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          echo "Environment Health: ${{ steps.eb-health.outputs.health }}"
+          echo "Environment Status: ${{ steps.eb-health.outputs.status }}"
+          echo "Main App: ${{ steps.app-check.outputs.main }}"
+          echo "Admin Interface: ${{ steps.app-check.outputs.admin }}"
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          echo "Immediate action required!"
+          
+          # This would trigger alerts in a real environment
+          exit 1
+
+  performance-check:
+    name: Performance Check
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Response time test
+        run: |
+          echo "Testing application response times..."
+          
+          # Test main page response time
+          RESPONSE_TIME=$(curl -o /dev/null -s -w '%{time_total}' https://antinvestor.tech/)
+          echo "Main page response time: ${RESPONSE_TIME}s"
+          
+          # Alert if response time is too high (>5 seconds)
+          if (( $(echo "$RESPONSE_TIME > 5.0" | bc -l) )); then
+            echo "⚠️ Slow response time detected: ${RESPONSE_TIME}s"
+          else
+            echo "✅ Response time is acceptable"
+          fi
+
+      - name: SSL certificate check
+        run: |
+          echo "Checking SSL certificate..."
+          
+          # Check certificate expiry
+          EXPIRY=$(echo | openssl s_client -servername antinvestor.tech -connect antinvestor.tech:443 2>/dev/null | openssl x509 -noout -dates | grep notAfter | cut -d= -f2)
+          echo "SSL certificate expires: $EXPIRY"
+          
+          # Convert to epoch time and check if expiring within 30 days
+          EXPIRY_EPOCH=$(date -d "$EXPIRY" +%s)
+          CURRENT_EPOCH=$(date +%s)
+          DAYS_UNTIL_EXPIRY=$(( (EXPIRY_EPOCH - CURRENT_EPOCH) / 86400 ))
+          
+          echo "Days until SSL expiry: $DAYS_UNTIL_EXPIRY"
+          
+          if [ $DAYS_UNTIL_EXPIRY -lt 30 ]; then
+            echo "⚠️ SSL certificate expires in $DAYS_UNTIL_EXPIRY days"
+          else
+            echo "✅ SSL certificate is valid"
+          fi

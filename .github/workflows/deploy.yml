@@ -1,0 +1,457 @@
+name: CI/CD Pipeline - Pretix Deployment
+
+on:
+  push:
+    branches: [main, production]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy to'
+        required: true
+        default: 'prod'
+        type: choice
+        options:
+          - prod
+          - staging
+      skip_tests:
+        description: 'Skip tests (emergency deployment)'
+        required: false
+        default: false
+        type: boolean
+
+env:
+  AWS_REGION: us-west-2
+  ECR_REPOSITORY: pretix
+  EB_APPLICATION_NAME: pretix-prod
+  EB_ENVIRONMENT_NAME: pretix-prod
+  TERRAFORM_VERSION: 1.12.2
+
+jobs:
+  # Security and Code Quality Checks
+  security-scan:
+    name: Security & Quality Scan
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && !inputs.skip_tests)
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Trivy vulnerability scanner
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+
+      - name: Upload Trivy scan results
+        uses: github/codeql-action/upload-sarif@v2
+        if: always()
+        with:
+          sarif_file: 'trivy-results.sarif'
+
+      - name: Dockerfile security scan
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: docker/Dockerfile
+          format: sarif
+          output-file: hadolint-results.sarif
+          no-fail: true
+
+      - name: Upload Hadolint scan results
+        uses: github/codeql-action/upload-sarif@v2
+        if: always()
+        with:
+          sarif_file: hadolint-results.sarif
+
+  # Infrastructure Validation
+  terraform-validate:
+    name: Terraform Validation
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && !inputs.skip_tests)
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+
+      - name: Terraform Format Check
+        run: terraform fmt -check -recursive
+
+      - name: Terraform Init
+        run: terraform init -backend=false
+
+      - name: Terraform Validate
+        run: terraform validate
+
+      - name: Run tfsec security scanner
+        uses: aquasecurity/tfsec-action@v1.0.3
+        with:
+          soft_fail: true
+
+  # Docker Build and Test
+  build:
+    name: Build and Test Docker Image
+    runs-on: ubuntu-latest
+    needs: [security-scan, terraform-validate]
+    if: always() && (needs.security-scan.result == 'success' || needs.security-scan.result == 'skipped') && (needs.terraform-validate.result == 'success' || needs.terraform-validate.result == 'skipped')
+    outputs:
+      image-tag: ${{ steps.meta.outputs.tags }}
+      image-digest: ${{ steps.build.outputs.digest }}
+      image-uri: ${{ steps.image-uri.outputs.uri }}
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=sha,prefix={{branch}}-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push Docker image
+        id: build
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./docker/Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          platforms: linux/amd64
+          provenance: true
+          sbom: true
+
+      - name: Set image URI output
+        id: image-uri
+        run: |
+          IMAGE_URI=$(echo "${{ steps.meta.outputs.tags }}" | head -n1)
+          echo "uri=$IMAGE_URI" >> $GITHUB_OUTPUT
+
+      - name: Run container security scan
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: ${{ steps.image-uri.outputs.uri }}
+          format: 'sarif'
+          output: 'trivy-image-results.sarif'
+
+      - name: Upload image scan results
+        uses: github/codeql-action/upload-sarif@v2
+        if: always()
+        with:
+          sarif_file: 'trivy-image-results.sarif'
+
+      - name: Test container startup
+        run: |
+          echo "Testing container startup..."
+          docker run --rm -d --name test-container \
+            -e DB_HOST=test-host \
+            -e DB_PORT=5432 \
+            -e DB_USER=test \
+            -e DB_NAME=test \
+            -e DB_PASSWORD=test \
+            -e REDIS_HOST=test-redis \
+            -e REDIS_PORT=6379 \
+            ${{ steps.image-uri.outputs.uri }} sleep 30
+          
+          # Wait a moment for container to start
+          sleep 5
+          
+          # Check if container is running
+          if docker ps | grep test-container; then
+            echo "✅ Container started successfully"
+            docker logs test-container
+          else
+            echo "❌ Container failed to start"
+            docker logs test-container
+            exit 1
+          fi
+          
+          # Cleanup
+          docker stop test-container || true
+
+  # Pre-deployment Infrastructure Check
+  pre-deploy-check:
+    name: Pre-deployment Infrastructure Check
+    runs-on: ubuntu-latest
+    needs: build
+    if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Check Elastic Beanstalk environment health
+        run: |
+          HEALTH=$(aws elasticbeanstalk describe-environments \
+            --application-name ${{ env.EB_APPLICATION_NAME }} \
+            --environment-names ${{ env.EB_ENVIRONMENT_NAME }} \
+            --query 'Environments[0].Health' \
+            --output text)
+          
+          echo "Current environment health: $HEALTH"
+          
+          if [ "$HEALTH" = "Red" ]; then
+            echo "❌ Environment is unhealthy. Aborting deployment."
+            exit 1
+          fi
+
+      - name: Check RDS connectivity
+        run: |
+          RDS_ENDPOINT=$(aws rds describe-db-instances \
+            --query 'DBInstances[?DBName==`pretix`].Endpoint.Address' \
+            --output text)
+          
+          if [ -z "$RDS_ENDPOINT" ]; then
+            echo "❌ RDS instance not found"
+            exit 1
+          fi
+          
+          echo "✅ RDS endpoint found: $RDS_ENDPOINT"
+
+  deploy:
+    name: Deploy to Elastic Beanstalk
+    runs-on: ubuntu-latest
+    needs: [build, pre-deploy-check]
+    if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+    environment:
+      name: production
+      url: https://antinvestor.tech
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Get ECR repository URI
+        id: ecr-uri
+        run: |
+          ECR_URI=$(aws ecr describe-repositories --repository-names ${{ env.ECR_REPOSITORY }} --query 'repositories[0].repositoryUri' --output text)
+          echo "ecr-uri=$ECR_URI" >> $GITHUB_OUTPUT
+
+      - name: Prepare deployment package
+        run: |
+          # Create deployment directory
+          mkdir -p deployment-package/.ebextensions
+          mkdir -p deployment-package/.platform/hooks/postdeploy
+          
+          # Copy deployment files
+          cp -r deployment/initial/.ebextensions/* deployment-package/.ebextensions/
+          cp -r deployment/initial/.platform/* deployment-package/.platform/
+          
+          # Create Dockerrun.aws.json with actual values
+          IMAGE_TAG=$(echo "${{ needs.build.outputs.image-tag }}" | cut -d: -f2)
+          sed "s|%ECR_REPOSITORY_URL%|${{ steps.ecr-uri.outputs.ecr-uri }}|g; s|%DOCKER_IMAGE_TAG%|$IMAGE_TAG|g" \
+            deployment/initial/Dockerrun.aws.json > deployment-package/Dockerrun.aws.json
+          
+          # Create deployment zip
+          cd deployment-package
+          zip -r ../deployment.zip .
+          cd ..
+
+      - name: Create Elastic Beanstalk application version
+        id: create-version
+        run: |
+          VERSION_LABEL="${{ github.sha }}-$(date +%Y%m%d-%H%M%S)"
+          
+          # Upload to S3
+          aws s3 cp deployment.zip s3://${{ secrets.EB_DEPLOYMENT_BUCKET }}/versions/$VERSION_LABEL.zip
+          
+          # Create application version
+          aws elasticbeanstalk create-application-version \
+            --application-name ${{ env.EB_APPLICATION_NAME }} \
+            --version-label $VERSION_LABEL \
+            --source-bundle S3Bucket=${{ secrets.EB_DEPLOYMENT_BUCKET }},S3Key=versions/$VERSION_LABEL.zip \
+            --description "Deployed from commit ${{ github.sha }}"
+          
+          echo "version-label=$VERSION_LABEL" >> $GITHUB_OUTPUT
+
+      - name: Deploy to Elastic Beanstalk
+        run: |
+          aws elasticbeanstalk update-environment \
+            --application-name ${{ env.EB_APPLICATION_NAME }} \
+            --environment-name ${{ env.EB_ENVIRONMENT_NAME }} \
+            --version-label ${{ steps.create-version.outputs.version-label }}
+
+      - name: Wait for deployment
+        id: wait-deploy
+        run: |
+          echo "Waiting for deployment to complete..."
+          
+          # Wait with timeout
+          timeout 1200 aws elasticbeanstalk wait environment-updated \
+            --application-name ${{ env.EB_APPLICATION_NAME }} \
+            --environment-name ${{ env.EB_ENVIRONMENT_NAME }} || {
+            echo "❌ Deployment timed out after 20 minutes"
+            exit 1
+          }
+
+      - name: Post-deployment health check
+        run: |
+          STATUS=$(aws elasticbeanstalk describe-environments \
+            --application-name ${{ env.EB_APPLICATION_NAME }} \
+            --environment-names ${{ env.EB_ENVIRONMENT_NAME }} \
+            --query 'Environments[0].Status' \
+            --output text)
+          
+          HEALTH=$(aws elasticbeanstalk describe-environments \
+            --application-name ${{ env.EB_APPLICATION_NAME }} \
+            --environment-names ${{ env.EB_ENVIRONMENT_NAME }} \
+            --query 'Environments[0].Health' \
+            --output text)
+          
+          echo "Environment Status: $STATUS"
+          echo "Environment Health: $HEALTH"
+          
+          if [ "$STATUS" != "Ready" ] || [ "$HEALTH" != "Green" ]; then
+            echo "❌ Deployment failed or unhealthy"
+            exit 1
+          fi
+
+      - name: Application smoke test
+        run: |
+          echo "Running application smoke tests..."
+          
+          # Test main application endpoint
+          for i in {1..5}; do
+            if curl -f -s --max-time 30 https://antinvestor.tech/healthcheck/; then
+              echo "✅ Health check passed"
+              break
+            else
+              echo "⏳ Health check attempt $i failed, retrying..."
+              sleep 10
+            fi
+            
+            if [ $i -eq 5 ]; then
+              echo "❌ Health check failed after 5 attempts"
+              exit 1
+            fi
+          done
+          
+          # Test admin interface
+          if curl -f -s --max-time 30 https://antinvestor.tech/control/ > /dev/null; then
+            echo "✅ Admin interface accessible"
+          else
+            echo "⚠️ Admin interface check failed (non-critical)"
+          fi
+
+  # Rollback on failure
+  rollback:
+    name: Rollback on Deployment Failure
+    runs-on: ubuntu-latest
+    needs: [build, deploy]
+    if: failure() && needs.deploy.result == 'failure'
+    
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Get previous version
+        id: previous-version
+        run: |
+          VERSIONS=$(aws elasticbeanstalk describe-application-versions \
+            --application-name ${{ env.EB_APPLICATION_NAME }} \
+            --query 'ApplicationVersions[?Status==`PROCESSED`].[VersionLabel,DateCreated]' \
+            --output text | sort -k2 -r | head -2)
+          
+          PREVIOUS_VERSION=$(echo "$VERSIONS" | tail -1 | cut -f1)
+          echo "Previous version: $PREVIOUS_VERSION"
+          echo "version=$PREVIOUS_VERSION" >> $GITHUB_OUTPUT
+
+      - name: Rollback to previous version
+        if: steps.previous-version.outputs.version != ''
+        run: |
+          echo "Rolling back to version: ${{ steps.previous-version.outputs.version }}"
+          
+          aws elasticbeanstalk update-environment \
+            --application-name ${{ env.EB_APPLICATION_NAME }} \
+            --environment-name ${{ env.EB_ENVIRONMENT_NAME }} \
+            --version-label ${{ steps.previous-version.outputs.version }}
+          
+          echo "Waiting for rollback to complete..."
+          aws elasticbeanstalk wait environment-updated \
+            --application-name ${{ env.EB_APPLICATION_NAME }} \
+            --environment-name ${{ env.EB_ENVIRONMENT_NAME }}
+
+  notify:
+    name: Notify Deployment Status
+    runs-on: ubuntu-latest
+    needs: [build, deploy, rollback]
+    if: always()
+    
+    steps:
+      - name: Notify success
+        if: needs.deploy.result == 'success'
+        run: |
+          echo "🚀 Deployment Successful!"
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          echo "📦 Image: ${{ needs.build.outputs.image-tag }}"
+          echo "🌍 Environment: ${{ env.EB_ENVIRONMENT_NAME }}"
+          echo "🔗 URL: https://antinvestor.tech"
+          echo "⚙️ Admin: https://antinvestor.tech/control/"
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+
+      - name: Notify failure with rollback
+        if: needs.deploy.result == 'failure' && needs.rollback.result == 'success'
+        run: |
+          echo "⚠️ Deployment Failed - Rollback Successful"
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          echo "❌ Deployment of ${{ needs.build.outputs.image-tag }} failed"
+          echo "✅ Successfully rolled back to previous version"
+          echo "🔍 Check logs for failure details"
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+
+      - name: Notify failure without rollback
+        if: needs.deploy.result == 'failure' && (needs.rollback.result != 'success' || needs.rollback.result == 'skipped')
+        run: |
+          echo "🚨 Critical Deployment Failure"
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          echo "❌ Deployment failed and rollback unavailable"
+          echo "🔧 Manual intervention required"
+          echo "📞 Contact DevOps team immediately"
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          exit 1

@@ -1,0 +1,191 @@
+# =============================================================================
+# Pretix AWS Deployment Configuration
+# =============================================================================
+# Copy this file to terraform.tfvars and customize the values below
+
+# =============================================================================
+# REQUIRED VARIABLES - You must set these values
+# =============================================================================
+
+# Your domain name (must have a Route53 hosted zone)
+domain_name = "antinvestor.tech"
+
+# Route53 hosted zone ID for your domain
+# Find this in AWS Console > Route53 > Hosted zones
+hosted_zone_id = "Z1234567890ABCDEF"
+
+# =============================================================================
+# AWS CONFIGURATION
+# =============================================================================
+
+# AWS region where resources will be created
+aws_region = "us-west-2"
+
+# Environment name (used in resource naming)
+environment = "prod"
+
+# Project name (used in resource naming)
+project_name = "pretix"
+
+# Availability zones to use (must be in the specified region)
+availability_zones = ["us-west-2a", "us-west-2b", "us-west-2c"]
+
+# =============================================================================
+# VPC CONFIGURATION
+# =============================================================================
+
+# Whether to create a new VPC (true) or use existing (false)
+create_vpc = true
+
+# VPC CIDR block (only used if create_vpc = true)
+vpc_cidr = "10.0.0.0/16"
+
+# Existing VPC ID (only used if create_vpc = false)
+# vpc_id = "vpc-12345678"
+
+# =============================================================================
+# DATABASE CONFIGURATION
+# =============================================================================
+
+# RDS PostgreSQL instance class
+# Options: db.t3.micro (cheapest), db.t3.small, db.t3.medium, etc.
+db_instance_class = "db.t3.micro"
+
+# Database storage in GB
+db_allocated_storage = 20
+
+# Enable Multi-AZ deployment for high availability (increases cost)
+db_multi_az = false
+
+# Database backup retention period in days
+db_backup_retention_period = 7
+
+# Database credentials
+db_username = "pretix"
+db_name = "pretix"
+
+# =============================================================================
+# REDIS CONFIGURATION
+# =============================================================================
+
+# ElastiCache Redis node type
+# Options: cache.t3.micro (cheapest), cache.t3.small, cache.t3.medium, etc.
+redis_node_type = "cache.t3.micro"
+
+# Number of Redis cache nodes
+redis_num_cache_nodes = 1
+
+# =============================================================================
+# ELASTIC BEANSTALK CONFIGURATION
+# =============================================================================
+
+# EC2 instance type for application servers
+# Options: t3.micro (cheapest), t3.small, t3.medium, etc.
+eb_instance_type = "t3.small"
+
+# Auto-scaling configuration
+eb_min_size = 1
+eb_max_size = 1
+
+# Health check URL path
+eb_health_check_url = "/healthcheck/"
+
+# =============================================================================
+# APPLICATION CONFIGURATION
+# =============================================================================
+
+# Pretix instance display name
+pretix_instance_name = "My Pretix Installation"
+
+# Default currency for tickets
+pretix_currency = "EUR"
+
+# Admin email for initial setup
+pretix_admin_email = "admin@antinvestor.tech"
+
+# =============================================================================
+# SMTP CONFIGURATION
+# =============================================================================
+# Configure these for email functionality (optional but recommended)
+
+# SMTP server hostname
+# For Amazon SES: email-smtp.us-east-1.amazonaws.com
+# For Gmail: smtp.gmail.com
+# For SendGrid: smtp.sendgrid.net
+smtp_host = ""
+
+# SMTP server port
+# Common values: 587 (TLS), 465 (SSL), 25 (plain)
+smtp_port = 587
+
+# SMTP username
+# For SES: Your SES SMTP username
+# For Gmail: Your Gmail address
+smtp_username = ""
+
+# From email address for outgoing emails
+smtp_from_email = "tickets@antinvestor.tech"
+
+# =============================================================================
+# ECR CONFIGURATION
+# =============================================================================
+
+# ECR repository name for Docker images
+ecr_repository_name = "pretix"
+
+# Docker image tag to deploy
+docker_image_tag = "latest"
+
+# =============================================================================
+# SSM PARAMETER NAMES FOR SECRETS
+# =============================================================================
+# These parameters will be created automatically, but you can customize the names
+
+# SSM parameter name for database password
+db_password_ssm_parameter = "/pretix/database/password"
+
+# SSM parameter name for SMTP password
+smtp_password_ssm_parameter = "/pretix/smtp/password"
+
+# SSM parameter name for pretix admin password
+pretix_admin_password_ssm_parameter = "/pretix/admin/password"
+
+# SSM parameter name for pretix secret key
+pretix_secret_key_ssm_parameter = "/pretix/secret_key"
+
+# =============================================================================
+# MONITORING AND BACKUP CONFIGURATION
+# =============================================================================
+
+# Enable CloudWatch alarms for monitoring
+enable_cloudwatch_alarms = true
+
+# Enable automated backups for RDS and EFS
+enable_automated_backups = true
+
+# =============================================================================
+# COST OPTIMIZATION EXAMPLES
+# =============================================================================
+
+# For development/testing (minimal cost):
+# db_instance_class = "db.t3.micro"
+# eb_instance_type = "t3.micro"
+# redis_node_type = "cache.t3.micro"
+# db_multi_az = false
+# enable_automated_backups = false
+
+# For production (balanced performance/cost):
+# db_instance_class = "db.t3.small"
+# eb_instance_type = "t3.small"
+# redis_node_type = "cache.t3.small"
+# db_multi_az = true
+# eb_min_size = 2
+# eb_max_size = 5
+
+# For high-traffic production:
+# db_instance_class = "db.t3.medium"
+# eb_instance_type = "t3.medium"
+# redis_node_type = "cache.t3.medium"
+# db_multi_az = true
+# eb_min_size = 3
+# eb_max_size = 10
